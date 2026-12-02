@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#101619">
+  <title>DOS2 冒险记录</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="DOS2 冒险记录首页">
+        <span class="brand-mark" aria-hidden="true">D2</span>
+        <span class="brand-copy">
+          <strong>DOS2 冒险记录</strong>
+          <span>只读游戏状态</span>
+        </span>
+      </a>
+      <div class="topbar-tools">
+        <section class="mode-card mode-live" id="modeCard" aria-label="当前查看范围">
+          <span class="mode-symbol" aria-hidden="true">✦</span>
+          <div class="mode-copy">
+            <span class="mode-label" id="modeLabel">实时状态</span>
+            <span class="mode-detail" id="modeDetail">正在连接</span>
+          </div>
+          <span class="game-status" id="gameStatus" role="status" aria-live="polite">等待状态</span>
+        </section>
+        <div class="connection-badge transport-connecting" id="transportBadge" role="status" aria-live="polite">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="transportLabel">正在连接</span>
+        </div>
+        <button class="button button-primary" id="refreshButton" type="button" disabled>
+          <span class="button-icon" aria-hidden="true">↻</span>
+          <span>重新获取</span>
+        </button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside class="sidebar" aria-label="当前状态说明">
+        <section class="sidebar-current">
+          <div class="section-kicker">当前状态</div>
+          <p class="sidebar-note">这一页只显示当前这一次游戏的读取结果。切换到历史记录的入口默认收起。</p>
+          <p class="sidebar-note">最近一份存档在后台读入，只用来支撑建议、附近物品与队伍数据，不会在页面上被选中或切换。</p>
+        </section>
+
+        <section class="session-section" hidden>
+          <div class="section-kicker">冒险记录</div>
+          <label class="field-label" for="sessionSelect">选择记录</label>
+          <select id="sessionSelect" class="session-select" aria-label="选择当前游戏或历史记录">
+            <option value="">当前游戏</option>
+          </select>
+          <p class="session-hint" id="sessionHint">连接后显示可用记录</p>
+        </section>
+
+        <section class="source-section" id="sourceSection" aria-labelledby="sourceHeading" hidden>
+          <div class="section-heading">
+            <div>
+              <div class="section-kicker">查看内容</div>
+              <h2 id="sourceHeading">实时与记录</h2>
+            </div>
+            <span class="count-pill" id="sourceCount" aria-label="记录数量">0</span>
+          </div>
+          <nav class="source-nav" id="sourceNav" aria-label="选择实时状态或已保存记录">
+            <button class="source-item active" type="button" data-view="live" aria-current="page">
+              <span class="source-icon live-icon" aria-hidden="true">●</span>
+              <span class="source-copy">
+                <strong>实时状态</strong>
+                <small>当前游戏</small>
+              </span>
+            </button>
+          </nav>
+          <div class="sidebar-empty" id="sidebarEmpty" hidden>
+            <span class="empty-mark" aria-hidden="true">◇</span>
+            <p>暂无已保存的记录</p>
+          </div>
+        </section>
+
+        <p class="sidebar-footnote">仅显示已读取到的游戏信息，不会更改游戏进度。<span class="build-stamp" id="buildStamp"></span></p>
+      </aside>
+
+      <main class="main-panel" id="mainContent">
+        <section class="view-heading">
+          <div class="heading-copy">
+            <p class="eyebrow" id="viewEyebrow">DOS2 · 冒险概览</p>
+            <h1 id="viewTitle">正在准备冒险记录</h1>
+            <p id="viewDescription">连接后会显示角色、物品与任务记录。</p>
+          </div>
+          <time class="recorded-at" id="recordedAt" hidden></time>
+        </section>
+
+        <section class="content-area" id="contentArea" aria-live="polite" aria-busy="false">
+          <div class="loading-card"><span class="loader" aria-hidden="true"></span><span>正在连接并读取游戏状态…</span></div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div class="drawer-root" id="drawerRoot" hidden>
+    <div class="drawer-backdrop" id="drawerBackdrop"></div>
+    <aside class="drawer" id="drawerPanel" role="dialog" aria-modal="true" aria-labelledby="drawerTitle" tabindex="-1">
+      <header class="drawer-head">
+        <div class="drawer-heading">
+          <p class="drawer-kicker" id="drawerKicker"></p>
+          <h2 id="drawerTitle"></h2>
+          <p class="drawer-meta" id="drawerMeta"></p>
+        </div>
+        <button class="drawer-close" id="drawerClose" type="button" aria-label="关闭详情（Esc）">×</button>
+      </header>
+      <div class="drawer-body" id="drawerBody"></div>
+    </aside>
+  </div>
+</body>
+</html>
