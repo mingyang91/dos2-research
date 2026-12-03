@@ -1385,7 +1385,8 @@
 
   function pollAdvice() {
     if (advicePoll.timer) return;
-    if (advicePoll.tries >= 12) return;
+    // The server can make two 20-second attempts with a short retry delay.
+    if (advicePoll.tries >= 24) return;
     advicePoll.timer = window.setTimeout(() => {
       advicePoll.timer = 0;
       advicePoll.tries += 1;
@@ -1404,17 +1405,17 @@
     const advice = view && view.advice && typeof view.advice === "object" ? view.advice : null;
     const workspace = rail.parentElement;
     if (workspace) workspace.classList.toggle("has-advice", Boolean(advice));
+    // A repeated loading packet still needs to schedule the next refresh.
+    if (advice?.status === "loading") pollAdvice();
+    else { stopAdvicePoll(); advicePoll.tries = 0; }
     const signature = signatureOf(advice);
     if (signature === adviceSignature) return;
     adviceSignature = signature;
     if (!advice) {
-      stopAdvicePoll();
       rail.replaceChildren();
       rail.hidden = true;
       return;
     }
-    if (cleanText(advice.status) === "loading") pollAdvice();
-    else { stopAdvicePoll(); advicePoll.tries = 0; }
     rail.hidden = false;
 
     const status = cleanText(advice.status) || "ok";

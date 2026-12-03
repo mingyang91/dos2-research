@@ -1,52 +1,9 @@
-"""Ask a cheap gateway model for tactical advice that cites the state summary.
+"""Ask local ChatGPT Codex for a single set of grounded tactical suggestions.
 
-The rules layer answers the questions a table can answer. What is left for a
-model is the combination judgement -- "this character is on a quest, the party
-has a decaying status, the healer is out of action points" -- and that judgement
-does not need an expensive model. This module is the only place that talks to a
-model; it takes the summary the page already builds, returns at most three
-suggestions, and never raises into the caller.
-
-Three things are deliberate:
-
-  * the model is chosen from `~/.pi/agent/models.json` by price, not by name.
-    The cost of one call is estimated with the token budget from the design
-    (963 in / 250 out), so the ranking is "cheapest per suggestion", which is
-    what a column that refreshes a dozen times an hour actually pays.
-  * every suggestion has to quote a fact that is in the summary. A suggestion
-    is kept only when every number and latin identifier in its `basis` strings
-    appears in the summary, and at least one of those strings carries a fact that
-    cannot be a coincidence: a decimal, three digits or more, an identifier such
-    as a status id, or a name taken from the summary. The residual gap: prose in
-    a `basis` string is not checked, so a fabricated name can ride along with a
-    verified number in the same string. Numbers and ids are the part that can be
-    checked mechanically, and they are the part the model invents most often.
-  * failure is quiet. Timeout, non-zero exit, unparseable output, an unknown
-    model: all of them come back as `status: "unavailable"` with one line of
-    reason, so the page can fall back to the rules layer and say so.
-
-The summary leaves the machine. It contains save content -- character names,
-quest text, the level name -- and nothing personal; still, the caller should
-only call this when the user has allowed the outbound request. Setting
-`DOS2_ADVISOR_DISABLE=1` turns the adapter off entirely (`available()` returns
-False and `ask()` answers "unavailable" without starting a process).
-
-Environment:
-
-  DOS2_ADVISOR_DISABLE=1      turn the adapter off (DOS2_ADVICE_MODEL=off does the same,
-                              because that is the switch the panel already reads)
-  DOS2_ADVISOR_MODEL=a/b      use this provider/model instead of the cheapest
-  DOS2_ADVISOR_PI=/path/pi    use another pi binary
-  DOS2_ADVISOR_MODELS=/path   read another models.json
-  DOS2_ADVISOR_AGENT_DIR=/path  another pi config root (default ~/.pi/agent)
-  DOS2_ADVISOR_THINKING=off   thinking level passed to pi (default off: latency)
-
-One trap this module had to handle: a process started inside another pi session
-inherits PI_CODING_AGENT_DIR, PI_MODEL and PI_SESSION_FILE, so a plain child `pi`
-reads that session's config instead of the user's, and answers `Unknown provider`
-for a provider that obviously exists in ~/.pi/agent/models.json. The child is
-therefore given the user's config root explicitly and the session variables are
-removed from its environment.
+The CLI uses its existing ChatGPT login and default model. Each request sends
+the compact game summary to OpenAI. The rules remain available if the CLI or
+its answer is unavailable. DOS2_ADVISOR_DISABLE=1 or DOS2_ADVICE_MODEL=off
+disables model requests. DOS2_ADVISOR_CODEX can select an installed binary.
 """
 from __future__ import annotations
 
@@ -56,6 +13,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 import unicodedata
 from typing import Any
@@ -63,17 +21,12 @@ from typing import Any
 ADVICE_LIMIT = 3
 DEFAULT_TIMEOUT = 20.0
 
-# One call's worth of tokens, from the design's cost table: prompt 453 + the
-# compact state block 510, answer 150-300. Used only to rank models by price.
-_INPUT_TOKENS = 963
-_OUTPUT_TOKENS = 250
-
 SYSTEM_PROMPT = """你是一位熟悉《神界：原罪 2》的战术顾问。下面这条消息是从最新存档和已发布状态里整理出的局面摘要，全部是客观事实，没有猜测。
 
 你的任务：只根据摘要里写的事实，给出至多 3 条对玩家当下有用的建议。忽略与摘要无关的常识闲聊。
 
 硬性要求：
-1. 每条建议必须引用摘要里的具体事实（角色名、状态 id、任务名、距离、关卡名），不能编造摘要里没有的敌人、物品、数值或任务。
+1. basis 数组中的每一项都要引用摘要里的具体事实。尽量照录角色名、状态 id、任务名、带小数的距离或关卡名。像「战斗进行中」这样缺少具体名词或数值的信息，请与对应的具体事实放在同一项中。不能编造摘要里没有的敌人、物品、数值或任务。
 2. 摘要里没有战斗回合数、敌人信息、地板效果时，不要装作知道；可以建议玩家自己确认。
 3. 涉及「这个角色与任务有关」时，只认摘要里列出的人物与任务关联，其余不要推测。
 4. 涉及状态解除时，只用摘要里给出的可解手段，不额外补充游戏常识。
@@ -94,19 +47,34 @@ SYSTEM_PROMPT = """你是一位熟悉《神界：原罪 2》的战术顾问。�
 
 语言：简体中文。风格：像坐在旁边的老玩家，直接说重点，不铺垫。"""
 
-# Flags that keep one advice call from doing anything but the completion. The
-# 2026-10-30 probe of print mode still connected a configured MCP server and got
-# a 401 with only --no-tools/--no-extensions set, hence the explicit --no-mcp.
-_ISOLATION_FLAGS = (
-    "-p",
-    "--mode", "json",
-    "--no-session",
-    "--no-tools",
-    "--no-extensions",
-    "--no-mcp",
-    "--no-skills",
-    "--no-prompt-templates",
-    "--no-context-files",
+# Keep the normal Codex auth store while isolating the non-interactive request
+# from user and project configuration. These flags target Codex CLI 0.172.
+_AUTH_STORE = 'cli_auth_credentials_store="auto"'
+_EXEC_FLAGS = (
+    "--json", "--ephemeral", "--ignore-user-config", "--ignore-rules",
+    "--sandbox", "read-only", "--skip-git-repo-check",
+    "-c", _AUTH_STORE,
+    "-c", 'model_provider="openai"',
+    "-c", "mcp_servers={}",
+    "-c", "project_doc_max_bytes=0",
+    "-c", 'web_search="disabled"',
+    "-c", "cloud.skills.enabled=false",
+    "-c", "suppress_unstable_features_warning=true",
+    "--enable", "skip_host_skill_discovery",
+    "--disable", "skill_search",
+    "--disable", "skill_mcp_dependency_install",
+    "--disable", "shell_tool",
+    "--disable", "shell_snapshot",
+    "--disable", "view_image",
+    "--disable", "apps",
+    "--disable", "plugins",
+    "--disable", "hooks",
+    "--disable", "memories",
+    "--disable", "multi_agent",
+    "--disable", "multi_agent_v2",
+    "--disable", "goals",
+    "--disable", "sleep_tool",
+    "--disable", "tool_suggest",
 )
 
 _SECRET = re.compile(r"\b(?:sk-[A-Za-z0-9_\-]{6,}|Bearer\s+[A-Za-z0-9._\-]{8,}|[A-Za-z0-9_\-]{40,})\b")
@@ -117,7 +85,7 @@ _CJK_NAME = re.compile(r"^[\u4e00-\u9fff·]{2,12}$")
 
 
 # --------------------------------------------------------------------------
-# model selection
+# availability
 
 
 def _truthy(value: str | None) -> bool:
@@ -131,108 +99,19 @@ def _disabled() -> bool:
     return own or panel
 
 
-def _pi_path() -> str | None:
-    configured = os.environ.get("DOS2_ADVISOR_PI")
+def _codex_path() -> str | None:
+    configured = os.environ.get("DOS2_ADVISOR_CODEX")
     if configured:
-        return configured if Path(configured).exists() else None
-    return shutil.which("pi")
-
-
-def _models_path() -> Path:
-    configured = os.environ.get("DOS2_ADVISOR_MODELS")
-    return Path(configured) if configured else _agent_dir() / "models.json"
-
-
-def _load_providers(path: Path) -> dict[str, dict]:
-    data = json.loads(path.read_text(encoding="utf-8"))
-    providers = data.get("providers")
-    return providers if isinstance(providers, dict) else {}
-
-
-def _cost(value: Any) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    return float(value)
-
-
-def _best_prices(model: dict) -> tuple[float, float] | None:
-    prices = model.get("cost")
-    if not isinstance(prices, dict):
-        return None
-    money_in, money_out = _cost(prices.get("input")), _cost(prices.get("output"))
-    if money_in is None or money_out is None:
-        return None
-    return money_in, money_out
-
-
-def _excluded(model_id: str, prices: tuple[float, float]) -> str | None:
-    """Why a model is not offered, or None when it is."""
-    lowered = model_id.lower()
-    if lowered.endswith(":batch"):
-        return "batch 模型是异步队列，不适合页面里的即时建议"
-    if lowered.endswith(":free") or lowered.endswith("-free"):
-        return "免费档限流且随上游下架，建议栏会悄悄降级"
-    if model_id.startswith("group/"):
-        return "路由组的 0 价是占位符，真实单价由路由决定"
-    if prices == (0.0, 0.0):
-        return "标价 0 但不是本机模型，单价不可知"
-    return None
-
-
-def candidates() -> list[dict]:
-    """Models from models.json, cheapest per call first. Never raises."""
-    try:
-        providers = _load_providers(_models_path())
-    except (OSError, ValueError):
-        return []
-    rows = []
-    for provider, entry in providers.items():
-        if not isinstance(entry, dict):
-            continue
-        for model in entry.get("models") or []:
-            if not isinstance(model, dict):
-                continue
-            model_id = str(model.get("id") or "").strip()
-            prices = _best_prices(model)
-            if not model_id or prices is None or _excluded(model_id, prices):
-                continue
-            per_call = prices[0] * _INPUT_TOKENS / 1e6 + prices[1] * _OUTPUT_TOKENS / 1e6
-            rows.append({"provider": provider, "model": model_id,
-                         "input_per_million": prices[0], "output_per_million": prices[1],
-                         "usd_per_call": round(per_call, 9)})
-    rows.sort(key=lambda row: (row["usd_per_call"], row["model"]))
-    return rows
-
-
-def select_model() -> dict | None:
-    """The model to use: the environment override, else the cheapest. Never raises."""
-    chosen = os.environ.get("DOS2_ADVISOR_MODEL", "").strip()
-    if chosen:
-        for row in candidates():
-            if row["model"] == chosen or f'{row["provider"]}/{row["model"]}' == chosen:
-                return {**row, "source": "DOS2_ADVISOR_MODEL"}
-        provider, _, model_id = chosen.partition("/")
-        return {"provider": provider or "magpie", "model": model_id or chosen,
-                "input_per_million": 0.0, "output_per_million": 0.0,
-                "usd_per_call": 0.0, "source": "DOS2_ADVISOR_MODEL"}
-    rows = candidates()
-    if not rows:
-        return None
-    return {**rows[0], "source": "cheapest per call"}
+        return shutil.which(str(Path(configured).expanduser().resolve()))
+    # launchd's system PATH omits Homebrew.
+    return shutil.which("codex", path="/opt/homebrew/bin:/usr/local/bin") or shutil.which("codex")
 
 
 def available() -> bool:
-    """True when a pi binary and a priced model are both configured.
-
-    Static check only: it does not contact the provider, so a model that is
-    listed but unreachable still gets True and then a quiet "unavailable" from
-    ask(). That keeps the common case off the network.
-    """
+    """Static check. The child checks for a ChatGPT login before sending data."""
     try:
-        if _disabled() or not _pi_path():
-            return False
-        return select_model() is not None
-    except Exception:
+        return not _disabled() and _codex_path() is not None
+    except OSError:
         return False
 
 
@@ -458,57 +337,69 @@ def _ground(entries: list[dict], summary: dict) -> tuple[list[dict], list[dict]]
 # the call
 
 
-def _agent_dir() -> Path:
-    configured = os.environ.get("DOS2_ADVISOR_AGENT_DIR")
-    return Path(configured) if configured else Path.home() / ".pi/agent"
-
-
-def _child_env() -> dict:
-    """The user's config root, without the model and session of the parent process."""
-    environment = dict(os.environ)
-    for name in ("PI_MODEL", "PI_PROVIDER", "PI_SESSION_FILE", "PI_SESSION_ID", "PI_REASONING_LEVEL"):
-        environment.pop(name, None)
-    environment["PI_CODING_AGENT_DIR"] = str(_agent_dir())
+def _child_env() -> dict[str, str]:
+    # No inherited API keys, endpoint overrides, or parent CLI session settings.
+    environment = {name: os.environ[name] for name in ("LANG", "LC_ALL", "LC_CTYPE", "TMPDIR")
+                   if name in os.environ}
+    environment.update(HOME=str(Path.home()), PATH=os.defpath)
     return environment
 
 
-def _run(command: list[str], timeout: float) -> tuple[int, str, str]:
-    """Run pi and return (returncode, stdout, stderr). Separated so tests can fake it."""
-    completed = subprocess.run(command, capture_output=True, text=True, timeout=timeout,
-                               stdin=subprocess.DEVNULL, env=_child_env())
-    return completed.returncode, completed.stdout, completed.stderr
+def _run(command: list[str], prompt: str, timeout: float) -> tuple[int, str] | None:
+    """Run Codex in an empty directory. None means there is no ChatGPT login."""
+    environment = _child_env()
+    deadline = time.monotonic() + timeout
+    with tempfile.TemporaryDirectory(prefix="dos2-advisor-") as directory:
+        # Checking the mode avoids sending the game summary with a stored API key
+        # and avoids using forced_login_method, which can sign that account out.
+        status = subprocess.run(
+            [command[0], "login", "status", "-c", _AUTH_STORE],
+            cwd=directory, env=environment, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, encoding="utf-8", timeout=min(timeout, 5.0),
+        )
+        if status.returncode or "Logged in using ChatGPT" not in (
+            status.stdout + "\n" + status.stderr
+        ).splitlines():
+            return None
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(command, timeout)
+        completed = subprocess.run(
+            command, cwd=directory, env=environment, input=prompt,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, encoding="utf-8", timeout=remaining,
+        )
+    return completed.returncode, completed.stdout
 
 
 def _redact(text: str) -> str:
     return _SECRET.sub("<redacted>", text or "")
 
 
-def _parse_events(stdout: str) -> tuple[str, dict]:
-    """The last assistant message's text and usage from the JSON event stream."""
+def _parse_events(stdout: str) -> tuple[str, dict] | None:
+    """Return the final assistant text and usage from a completed Codex turn."""
     text = ""
-    usage: dict = {}
-    latest_usage: dict = {}
     for line in stdout.splitlines():
-        line = line.strip()
-        if not line:
-            continue
         try:
             event = json.loads(line)
         except ValueError:
             continue
         if not isinstance(event, dict):
             continue
-        if isinstance(event.get("usage"), dict):
-            latest_usage = event["usage"]
-        message = event.get("message")
-        if event.get("type") == "message_end" and isinstance(message, dict) and message.get("role") == "assistant":
-            blocks = message.get("content")
-            if isinstance(blocks, list):
-                text = "".join(str(block.get("text") or "") for block in blocks
-                               if isinstance(block, dict) and block.get("type") == "text")
-            if isinstance(message.get("usage"), dict):
-                usage = message["usage"]
-    return text.strip(), (usage or latest_usage)
+        kind = event.get("type")
+        if kind == "turn.failed":
+            return None
+        if kind == "turn.started":
+            text = ""
+        if kind == "item.completed":
+            item = event.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message":
+                text = item.get("text") if isinstance(item.get("text"), str) else ""
+        if kind == "turn.completed":
+            usage = event.get("usage")
+            return text.strip(), usage if isinstance(usage, dict) else {}
+    return None
 
 
 def _extract_json(text: str) -> dict | None:
@@ -563,18 +454,19 @@ def _entries(payload: dict) -> list[dict] | None:
 
 
 def _result(status: str, *, advice: list[dict] | None = None, reason: str = "",
-            model: str = "", usage: dict | None = None, dropped: int = 0,
+            usage: dict | None = None, dropped: int = 0,
             started: float = 0.0) -> dict:
     usage = usage or {}
     return {
         "status": status,
         "advice": advice or [],
         "usage": {
-            "input_tokens": int(usage.get("input") or 0),
-            "output_tokens": int(usage.get("output") or 0),
-            "model": model,
-            "provider": (usage.get("provider") or ""),
-            "cost_usd": round(float((usage.get("cost") or {}).get("total") or 0), 8),
+            "input_tokens": int(usage.get("input_tokens") or 0),
+            "output_tokens": int(usage.get("output_tokens") or 0),
+            # exec JSONL reports tokens but does not name the default model.
+            "model": "",
+            "provider": "openai",
+            "cost_usd": None,
         },
         "duration_s": round(time.monotonic() - started, 3) if started else 0.0,
         "dropped": dropped,
@@ -583,57 +475,47 @@ def _result(status: str, *, advice: list[dict] | None = None, reason: str = "",
 
 
 def ask(summary: dict, timeout: float = DEFAULT_TIMEOUT) -> dict:
-    """Ask the cheapest model for at most three grounded suggestions.
-
-    Returns {"status": "ok"|"unavailable"|"invalid", "advice": [...], "usage": {...},
-    "duration_s": float} and never raises. "unavailable" means the answer could not
-    be obtained (disabled, no model, timeout, non-zero exit, unparseable output);
-    "invalid" means an answer came back but nothing in it could be tied to the
-    summary. The extra keys "dropped" and "reason" are additive: dropped counts
-    the suggestions thrown away for lack of a citable fact.
-    """
+    """Ask Codex for at most three suggestions and validate their game-state basis."""
     started = time.monotonic()
 
-    def unavailable(reason: str, model: str = "", usage: dict | None = None, dropped: int = 0) -> dict:
-        return _result("unavailable", reason=reason, model=model, usage=usage,
-                       dropped=dropped, started=started)
+    def unavailable(reason: str, usage: dict | None = None) -> dict:
+        return _result("unavailable", reason=reason, usage=usage, started=started)
 
     try:
         if _disabled():
-            return unavailable("模型建议已关闭（DOS2_ADVISOR_DISABLE）")
-        binary = _pi_path()
+            return unavailable("模型建议已关闭")
+        binary = _codex_path()
         if not binary:
-            return unavailable("找不到 pi 命令")
-        choice = select_model()
-        if not choice:
-            return unavailable("models.json 里没有可用价位的模型")
-        model = choice["model"]
-        command = [binary, *_ISOLATION_FLAGS,
-                   "--thinking", os.environ.get("DOS2_ADVISOR_THINKING", "off"),
-                   "--provider", choice["provider"], "--model", model,
-                   "--system-prompt", SYSTEM_PROMPT, _prompt(summary)]
+            return unavailable("找不到 Codex CLI")
+        command = [binary, "exec", *_EXEC_FLAGS, "-"]
+        prompt = SYSTEM_PROMPT + "\n\n" + _prompt(summary)
         try:
-            code, stdout, stderr = _run(command, timeout)
+            completed = _run(command, prompt, timeout)
         except subprocess.TimeoutExpired:
-            return unavailable(f"模型 {model} 超时 {timeout:.0f} 秒", model)
-        except OSError as error:
-            return unavailable(f"启动 pi 失败：{error}", model)
-        if code != 0:
-            note = " ".join((stderr or "").strip().splitlines()[-1:])[:160]
-            return unavailable(f"pi 退出码 {code}" + (f"：{note}" if note else ""), model)
-        text, usage = _parse_events(stdout)
+            return unavailable(f"Codex 超时 {timeout:.0f} 秒")
+        except OSError:
+            return unavailable("无法启动 Codex")
+        if completed is None:
+            return unavailable("Codex 未使用 ChatGPT 登录")
+        code, stdout = completed
+        if code:
+            return unavailable(f"Codex 退出码 {code}")
+        turn = _parse_events(stdout)
+        if turn is None:
+            return unavailable("Codex 未成功结束当前轮次")
+        text, usage = turn
         payload = _extract_json(text)
         if payload is None:
-            return unavailable("模型输出不是 JSON", model, usage)
+            return unavailable("模型输出不是 JSON", usage)
         entries = _entries(payload)
         if entries is None:
-            return _result("invalid", model=model, usage=usage, started=started,
+            return _result("invalid", usage=usage, started=started,
                            reason="模型输出里没有建议列表")
         if not entries:
             if payload.get("suggestions") or payload.get("advice"):
-                return _result("invalid", model=model, usage=usage, started=started,
+                return _result("invalid", usage=usage, started=started,
                                reason="建议列表里没有一条结构完整")
-            return _result("ok", advice=[], model=model, usage=usage, started=started,
+            return _result("ok", advice=[], usage=usage, started=started,
                            reason=_text(payload, "reason") or "模型认为没有值得提醒的事")
         kept, dropped = _ground(entries, summary)
         if not kept:
@@ -646,10 +528,10 @@ def ask(summary: dict, timeout: float = DEFAULT_TIMEOUT) -> dict:
                 return entry["basis"][0] if entry["basis"] else entry["title"]
 
             sample = "；".join(failing(entry) for entry in dropped[:2])[:120]
-            return _result("invalid", model=model, usage=usage, dropped=len(dropped), started=started,
+            return _result("invalid", usage=usage, dropped=len(dropped), started=started,
                            reason=f'{len(dropped)} 条建议没有一条能对上摘要里的事实：{sample}')
-        return _result("ok", advice=kept[:ADVICE_LIMIT], model=model, usage=usage,
+        return _result("ok", advice=kept[:ADVICE_LIMIT], usage=usage,
                        dropped=len(dropped), started=started,
                        reason=_text(payload, "reason"))
     except Exception as error:  # the caller gets a column, not a traceback
-        return unavailable(f"模型建议异常：{type(error).__name__}: {error}")
+        return unavailable(f"模型建议异常：{type(error).__name__}")

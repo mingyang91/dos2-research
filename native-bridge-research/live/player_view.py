@@ -10,7 +10,6 @@ import math
 import os
 from pathlib import Path
 import re
-import shutil
 import threading
 import time
 
@@ -392,9 +391,8 @@ class AdviceEngine:
                 return None
         if os.environ.get("DOS2_ADVICE_MODEL", "").strip().lower() in ("off", "0", "disabled"):
             return None
-        _ensure_advisor_binary()
         try:
-            import advice_model  # written by the model-adapter branch of this work item
+            import advice_model
         except Exception:
             return None
         return advice_model
@@ -461,36 +459,6 @@ class AdviceEngine:
             hour_ago = now - 3600.0
             self._calls = [stamp for stamp in self._calls if stamp >= hour_ago]
             return len(self._calls) < ADVICE_HOURLY_LIMIT
-
-
-def _ensure_advisor_binary():
-    """Make the advice adapter's `pi` callable from the viewer's process.
-
-    The viewer runs as a launchd job, whose PATH is ``/usr/bin:/bin:/usr/sbin:/sbin``.
-    Two things the model call needs are missing from it:
-
-      * ``pi`` itself, which lives in ``~/.local/bin`` and is only on the PATH of a
-        login shell.  The adapter takes an explicit path through
-        ``DOS2_ADVISOR_PI`` and otherwise falls back to ``which``.
-      * ``node``, which the ``pi`` launcher's shebang needs and which comes from
-        Homebrew or from pi's own managed install.
-
-    Without both, ``advice_model.ask`` answers "unavailable" on every page load and
-    the column only ever shows the rules.  Nothing is written to the environment
-    when the caller has set ``DOS2_ADVISOR_PI`` or when ``node`` is already
-    reachable, so a launchd job that carries a proper PATH keeps its own answer.
-    """
-    if not os.environ.get("DOS2_ADVISOR_PI"):
-        candidate = Path.home() / ".local" / "bin" / "pi"
-        if candidate.exists():
-            os.environ["DOS2_ADVISOR_PI"] = str(candidate)
-    if shutil.which("node"):
-        return
-    for directory in (Path.home() / ".local/share/pi-node/current/bin",
-                      Path("/opt/homebrew/bin"), Path("/usr/local/bin")):
-        if (directory / "node").exists():
-            os.environ["PATH"] = f"{directory}:{os.environ.get('PATH', '')}"
-            return
 
 
 def _advice_age_label(at):
